@@ -166,6 +166,78 @@ def historical_cohort_stats(metrics: pd.DataFrame, direction: str, today_row_cou
     }
 
 
+
+def build_research_watchlist(metrics: pd.DataFrame, latest_date):
+    """Create descriptive candidates for further study, not tomorrow forecasts."""
+    latest = metrics[metrics["source_date"] == latest_date].copy()
+    latest = latest[latest["daily_return_pct"].notna()].copy()
+    historical = metrics[metrics["source_date"] < latest_date].copy()
+    results = []
+
+    for _, row in latest.iterrows():
+        change = row.get("daily_return_pct")
+        if pd.isna(change) or abs(float(change)) < 1.0:
+            continue
+        direction = "Bullish-pattern study" if change > 0 else "Bearish-pattern study"
+        sign = 1 if change > 0 else -1
+        volume_ratio = row.get("volume_ratio")
+        delivery_diff = row.get("delivery_vs_avg")
+
+        # Compare this stock only with its own earlier sessions exhibiting a
+        # similar directional move and elevated relative volume.
+        prior = historical[historical["symbol"] == row["symbol"]].copy()
+        prior = prior[prior["next_return_pct"].notna()]
+        prior = prior[(prior["daily_return_pct"] * sign >= 1.0)]
+        if pd.notna(volume_ratio) and volume_ratio >= 1.2:
+            prior = prior[prior["volume_ratio"] >= 1.2]
+        prior = prior[prior["daily_return_pct"].abs() >= 1.0]
+        examples = int(len(prior))
+        if examples:
+            same_direction = (prior["next_return_pct"] * sign > 0)
+            follow_through = float(same_direction.mean() * 100)
+            median_next = float(prior["next_return_pct"].median())
+        else:
+            follow_through = None
+            median_next = None
+
+        momentum_points = min(abs(float(change)) / 5.0, 1.0) * 25
+        volume_points = min(max(float(volume_ratio) - 1.0, 0.0) / 2.0, 1.0) * 25 if pd.notna(volume_ratio) else 0
+        delivery_points = min(max(sign * float(delivery_diff), 0.0) / 10.0, 1.0) * 15 if pd.notna(delivery_diff) else 0
+        history_points = (follow_through * 0.35) if examples >= 5 else 0
+        score = round(momentum_points + volume_points + delivery_points + history_points, 1)
+
+        if examples < 5:
+            confidence = "Low — limited analogues"
+        elif examples < 15:
+            confidence = "Moderate — small sample"
+        else:
+            confidence = "Better sample — still not predictive"
+
+        results.append({
+            "Symbol": row["symbol"],
+            "Study group": direction,
+            "Change %": round(float(change), 2),
+            "Volume / 20D avg": round(float(volume_ratio), 2) if pd.notna(volume_ratio) else None,
+            "Delivery vs 20D avg (pp)": round(float(delivery_diff), 2) if pd.notna(delivery_diff) else None,
+            "Historical examples": examples,
+            "Same-direction next-session frequency %": round(follow_through, 1) if follow_through is not None else None,
+            "Median next-session return %": round(median_next, 2) if median_next is not None else None,
+            "Research score / 100": score,
+            "Data confidence": confidence,
+        })
+
+    watch = pd.DataFrame(results)
+    if watch.empty:
+        return watch, watch
+    bullish = watch[watch["Study group"] == "Bullish-pattern study"].sort_values(
+        ["Research score / 100", "Historical examples"], ascending=False
+    ).head(10)
+    bearish = watch[watch["Study group"] == "Bearish-pattern study"].sort_values(
+        ["Research score / 100", "Historical examples"], ascending=False
+    ).head(10)
+    return bullish.reset_index(drop=True), bearish.reset_index(drop=True)
+
+
 def render_tables(metrics: pd.DataFrame):
     latest_date = max(metrics["source_date"])
     latest = metrics[metrics["source_date"] == latest_date].copy()
@@ -243,6 +315,24 @@ if "nse_metrics" in st.session_state:
     with right:
         st.markdown("#### Top losers (descriptive, not recommendations)")
         st.dataframe(losers, use_container_width=True, hide_index=True)
+
+    st.subheader("Next-session research watchlist")
+    st.caption("Descriptive candidates for further study based on the latest session. These are not forecasts or buy/sell recommendations. Research score is a transparent sorting aid, not a probability of success.")
+    bullish_watch, bearish_watch = build_research_watchlist(metrics, latest_date)
+    watch_left, watch_right = st.columns(2)
+    with watch_left:
+        st.markdown("#### Bullish-pattern candidates")
+        if bullish_watch.empty:
+            st.info("No bullish-pattern candidates met the screening conditions in this dataset.")
+        else:
+            st.dataframe(bullish_watch, use_container_width=True, hide_index=True)
+    with watch_right:
+        st.markdown("#### Bearish-pattern candidates")
+        if bearish_watch.empty:
+            st.info("No bearish-pattern candidates met the screening conditions in this dataset.")
+        else:
+            st.dataframe(bearish_watch, use_container_width=True, hide_index=True)
+    st.caption("The historical frequency is calculated from earlier sessions for the same symbol. A small sample is unreliable; missing volume or delivery data reduces the score. Check company announcements and broader market conditions separately.")
 
     st.subheader("Historical follow-through study")
     st.write("This section looks at earlier stock-sessions with a move of at least 2% and volume at least 1.5 times the previous 20-session average. It measures the following session in the historical data only; it is not a forecast for any individual stock.")
