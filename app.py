@@ -147,23 +147,88 @@ def add_metrics(hist: pd.DataFrame) -> pd.DataFrame:
     return x
 
 
-def historical_cohort_stats(metrics: pd.DataFrame, direction: str, today_row_count: int):
-    # Historical analogue cohort: same direction and >=2% move, relative volume >=1.5x.
+def historical_cohort_stats(metrics: pd.DataFrame, direction: str, today_row_count: int = 0):
+    """Measure next-session follow-through with a transparent volume fallback."""
     h = metrics[metrics["next_return_pct"].notna()].copy()
     if direction == "Gainer":
-        h = h[(h["daily_return_pct"] >= 2.0) & (h["volume_ratio"] >= 1.5)]
+        h = h[h["daily_return_pct"] >= 2.0]
         continuation = h["next_return_pct"] > 0
     else:
-        h = h[(h["daily_return_pct"] <= -2.0) & (h["volume_ratio"] >= 1.5)]
+        h = h[h["daily_return_pct"] <= -2.0]
         continuation = h["next_return_pct"] < 0
+
+    # Prefer elevated-volume analogues, but don't make the whole cohort disappear
+    # when volume history is unavailable or too sparse.
+    volume_available = h["volume_ratio"].notna().sum()
+    used_volume_filter = False
+    if volume_available >= 5:
+        with_volume = h[h["volume_ratio"] >= 1.5]
+        if len(with_volume) >= 5:
+            h = with_volume
+            used_volume_filter = True
+            continuation = h["next_return_pct"] > 0 if direction == "Gainer" else h["next_return_pct"] < 0
+
     if h.empty:
-        return {"historical_examples": 0, "continuation_pct": None, "mean_next_return_pct": None, "median_next_return_pct": None}
+        return {"historical_examples": 0, "continuation_pct": None,
+                "mean_next_return_pct": None, "median_next_return_pct": None,
+                "volume_filter_used": used_volume_filter, "eligible_move_examples": 0}
     return {
         "historical_examples": int(len(h)),
         "continuation_pct": float(continuation.mean() * 100),
         "mean_next_return_pct": float(h["next_return_pct"].mean()),
         "median_next_return_pct": float(h["next_return_pct"].median()),
+        "volume_filter_used": used_volume_filter,
+        "eligible_move_examples": int(len(h)),
     }
+
+
+def add_technical_research(metrics: pd.DataFrame) -> pd.DataFrame:
+    """Daily-bar technical context. POC is explicitly a proxy, not true order flow."""
+    x = metrics.sort_values(["symbol", "source_date"]).copy()
+    grouped = x.groupby("symbol", group_keys=False)
+    x["snr_support_20d"] = grouped["low"].transform(lambda s: s.shift(1).rolling(20, min_periods=5).min())
+    x["snr_resistance_20d"] = grouped["high"].transform(lambda s: s.shift(1).rolling(20, min_periods=5).max())
+    x["distance_support_pct"] = (x["close"] / x["snr_support_20d"] - 1) * 100
+    x["distance_resistance_pct"] = (x["snr_resistance_20d"] / x["close"] - 1) * 100
+
+    high_2ago = grouped["high"].shift(2)
+    low_2ago = grouped["low"].shift(2)
+    x["fvg"] = "None detected"
+    x.loc[x["low"].gt(high_2ago) & high_2ago.notna(), "fvg"] = "Bullish FVG"
+    x.loc[x["high"].lt(low_2ago) & low_2ago.notna(), "fvg"] = "Bearish FVG"
+
+    prior_swing_high = grouped["high"].transform(lambda s: s.shift(1).rolling(10, min_periods=5).max())
+    prior_swing_low = grouped["low"].transform(lambda s: s.shift(1).rolling(10, min_periods=5).min())
+    x["smc_structure"] = "No 10-session break"
+    x.loc[x["close"].gt(prior_swing_high) & prior_swing_high.notna(), "smc_structure"] = "Bullish BOS candidate"
+    x.loc[x["close"].lt(prior_swing_low) & prior_swing_low.notna(), "smc_structure"] = "Bearish BOS candidate"
+
+    typical = (x["high"] + x["low"] + x["close"]) / 3
+    x["typical_price_volume"] = typical * x["volume"].fillna(0)
+    x["orderflow_poc_proxy_20d"] = x.groupby("symbol")["typical_price_volume"].transform(lambda s: s.shift(1).rolling(20, min_periods=5).sum()) / x.groupby("symbol")["volume"].transform(lambda s: s.shift(1).rolling(20, min_periods=5).sum()).replace(0, pd.NA)
+    x["close_vs_poc_proxy_pct"] = (x["close"] / x["orderflow_poc_proxy_20d"] - 1) * 100
+    return x
+
+
+def build_technical_watch(metrics: pd.DataFrame, latest_date):
+    latest = metrics[metrics["source_date"] == latest_date].copy()
+    if latest.empty:
+        return pd.DataFrame()
+    out = pd.DataFrame({
+        "Symbol": latest["symbol"],
+        "Close": latest["close"],
+        "SNR support (20D)": latest["snr_support_20d"],
+        "SNR resistance (20D)": latest["snr_resistance_20d"],
+        "Distance to support %": latest["distance_support_pct"],
+        "Distance to resistance %": latest["distance_resistance_pct"],
+        "FVG context": latest["fvg"],
+        "SMC structure": latest["smc_structure"],
+        "Orderflow POC proxy (20D)": latest["orderflow_poc_proxy_20d"],
+        "Close vs POC proxy %": latest["close_vs_poc_proxy_pct"],
+        "Volume / 20D avg": latest["volume_ratio"],
+    })
+    out = out.replace([float("inf"), float("-inf")], pd.NA)
+    return out
 
 
 
@@ -282,7 +347,7 @@ if run:
         else:
             with st.spinner("Checking NSE archive and downloading available daily reports..."):
                 history, download_log = fetch_history(lookback)
-        metrics = add_metrics(history)
+        metrics = add_technical_research(add_metrics(history))
         latest_date, gainers, losers, latest = render_tables(metrics)
         st.session_state["nse_metrics"] = metrics
         st.session_state["nse_gainers"] = gainers
@@ -334,8 +399,8 @@ if "nse_metrics" in st.session_state:
             st.dataframe(bearish_watch, use_container_width=True, hide_index=True)
     st.caption("The historical frequency is calculated from earlier sessions for the same symbol. A small sample is unreliable; missing volume or delivery data reduces the score. Check company announcements and broader market conditions separately.")
 
-    st.subheader("Historical follow-through study")
-    st.write("This section looks at earlier stock-sessions with a move of at least 2% and volume at least 1.5 times the previous 20-session average. It measures the following session in the historical data only; it is not a forecast for any individual stock.")
+    st.subheader("Historical gainer–loser cohort study")
+    st.write("Compares earlier sessions with moves of at least 2% against the next available session for each symbol. Elevated volume is applied when enough valid volume observations exist; otherwise the app reports the broader price-move cohort so the study does not silently return an empty result.")
     a, b = st.columns(2)
     for col, direction in ((a, "Gainer"), (b, "Loser")):
         stats = historical_cohort_stats(metrics, direction, len(gainers if direction == "Gainer" else losers))
@@ -347,11 +412,28 @@ if "nse_metrics" in st.session_state:
                 st.metric("Historical examples", f"{stats['historical_examples']:,}")
                 st.metric("Same-direction next-session frequency", f"{stats['continuation_pct']:.1f}%")
                 st.metric("Average next-session return", f"{stats['mean_next_return_pct']:+.2f}%")
-                st.caption(f"Median next-session return: {stats['median_next_return_pct']:+.2f}%")
+                st.caption(f"Median next-session return: {stats['median_next_return_pct']:+.2f}%. Volume filter used: {'Yes' if stats.get('volume_filter_used') else 'No / insufficient volume history'}")
+
+    st.subheader("Technical research scanner — SNR, FVG, SMC & Order Flow")
+    st.caption("Daily-bar context for further study. SNR uses prior 20-session highs/lows; FVG uses a three-candle gap test; SMC flags a close beyond the prior 10-session range. True volume-profile POC/order flow requires intraday trade or volume-at-price data, so this screen shows a clearly labelled 20-session typical-price × volume proxy instead.")
+    tech = build_technical_watch(metrics, latest_date)
+    if tech.empty:
+        st.info("No technical rows are available for the latest session.")
+    else:
+        t1, t2, t3, t4 = st.tabs(["SNR levels", "FVG", "SMC structure", "Order Flow / POC proxy"])
+        with t1:
+            st.dataframe(tech[["Symbol", "Close", "SNR support (20D)", "SNR resistance (20D)", "Distance to support %", "Distance to resistance %"]], use_container_width=True, hide_index=True)
+        with t2:
+            st.dataframe(tech[tech["FVG context"] != "None detected"][["Symbol", "Close", "FVG context"]], use_container_width=True, hide_index=True)
+        with t3:
+            st.dataframe(tech[tech["SMC structure"] != "No 10-session break"][["Symbol", "Close", "SMC structure"]], use_container_width=True, hide_index=True)
+        with t4:
+            st.dataframe(tech[["Symbol", "Close", "Orderflow POC proxy (20D)", "Close vs POC proxy %", "Volume / 20D avg"]], use_container_width=True, hide_index=True)
+        st.download_button("Download technical research scan CSV", tech.to_csv(index=False).encode("utf-8"), file_name="nse_technical_research_scan.csv", mime="text/csv")
 
     st.subheader("Data quality and coverage")
     sessions = metrics["source_date"].nunique()
-    st.write(f"Verified trading sessions in dataset: **{sessions}**. For a meaningful 20-session volume baseline and a reliable historical study, collect at least 60–120 sessions. A small sample can produce unstable results.")
+    st.write(f"Verified trading sessions in dataset: **{sessions}**. For a meaningful 20-session volume baseline and a more stable historical cohort study, collect at least 60–120 trading sessions. FVG/SMC/SNR flags from daily bars are simplified context, not intraday execution signals. A small sample can produce unstable results.")
     st.dataframe(st.session_state.get("nse_log", pd.DataFrame()), use_container_width=True, hide_index=True)
     st.download_button("Download analysed history as CSV", metrics.to_csv(index=False).encode("utf-8"), file_name="nse_historical_pattern_study.csv", mime="text/csv")
 else:
