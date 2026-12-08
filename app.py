@@ -211,6 +211,21 @@ def add_technical_research(metrics: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_technical_watch(metrics: pd.DataFrame, latest_date):
+    """Build the technical table defensively, including after Streamlit code updates.
+
+    Older Streamlit sessions can retain a metrics DataFrame created before the
+    technical columns existed. Recalculate those columns here instead of
+    raising a KeyError when the page renders.
+    """
+    required = {
+        "snr_support_20d", "snr_resistance_20d",
+        "distance_support_pct", "distance_resistance_pct",
+        "fvg", "smc_structure", "orderflow_poc_proxy_20d",
+        "close_vs_poc_proxy_pct",
+    }
+    if not required.issubset(set(metrics.columns)):
+        metrics = add_technical_research(metrics)
+
     latest = metrics[metrics["source_date"] == latest_date].copy()
     if latest.empty:
         return pd.DataFrame()
